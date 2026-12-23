@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import Link from "next/link";
 import {
   Plus,
@@ -12,20 +12,91 @@ import {
   Dumbbell,
   X,
 } from "lucide-react";
+import { supabase } from "@/lib/supabaseClient";
 import WeightChart from "@/components/weightChart";
 import {
-  INITIAL_ACTIVITIES,
-  INITIAL_WEIGHTS,
-  PRESET_HABITS,
-  REWARD_CATALOG,
-  WEEKLY_STATUS,
-} from "@/data/mockData";
-import { ActivityItem, WeightEntry } from "@/types/health";
+  ActivityItem,
+  PresetHabit,
+  RewardItem,
+  WeightEntry,
+} from "@/types/health";
+
+// Extends ActivityItem locally so we also keep the exact timestamp for weekly dots
+interface LedgerEntry extends ActivityItem {
+  createdAt: string;
+}
+
+// Formats today's local date as YYYY-MM-DD (avoids timezone shifts)
+function getLocalDateISO(date = new Date()) {
+  const year = date.getFullYear();
+  const month = String(date.getMonth() + 1).padStart(2, "0");
+  const day = String(date.getDate()).padStart(2, "0");
+  return `${year}-${month}-${day}`;
+}
+
+// Turns "2026-12-22" into "Dec 22" for the weight chart
+function formatShortDate(isoDate: string) {
+  const [year, month, day] = isoDate.split("-").map(Number);
+  const d = new Date(year, month - 1, day);
+  return d.toLocaleDateString("en-US", { month: "short", day: "numeric" });
+}
+
+// Turns a database timestamp into "Today", "Yesterday", or "Dec 22"
+function formatActivityDate(timestamp: string) {
+  const date = new Date(timestamp);
+  const today = new Date();
+  const yesterday = new Date();
+  yesterday.setDate(today.getDate() - 1);
+
+  if (date.toDateString() === today.toDateString()) return "Today";
+  if (date.toDateString() === yesterday.toDateString()) return "Yesterday";
+  return date.toLocaleDateString("en-US", { month: "short", day: "numeric" });
+}
+
+// Builds the M T W T F S S dots from real point_ledger entries for this week
+function getWeeklyDots(activities: LedgerEntry[], now: Date | null) {
+  const dayLabels = ["M", "T", "W", "T", "F", "S", "S"];
+  if (!now) {
+    return dayLabels.map((day) => ({ day, status: "empty" as const }));
+  }
+
+  const dayOfWeek = now.getDay(); // 0 = Sun, 1 = Mon ... 6 = Sat
+  const diffToMonday = dayOfWeek === 0 ? -6 : 1 - dayOfWeek;
+
+  const monday = new Date(now);
+  monday.setDate(now.getDate() + diffToMonday);
+
+  return dayLabels.map((label, index) => {
+    const target = new Date(monday);
+    target.setDate(monday.getDate() + index);
+    const targetIso = getLocalDateISO(target);
+
+    const dayLogs = activities.filter(
+      (item) => getLocalDateISO(new Date(item.createdAt)) === targetIso
+    );
+
+    if (dayLogs.some((item) => item.type === "redeem")) {
+      return { day: label, status: "flex" as const };
+    }
+    if (dayLogs.some((item) => item.type === "earn")) {
+      return { day: label, status: "done" as const };
+    }
+    return { day: label, status: "empty" as const };
+  });
+}
 
 export default function HomePage() {
-  // Core app state (will connect to Supabase later)
-  const [activities, setActivities] = useState<ActivityItem[]>(INITIAL_ACTIVITIES);
-  const [weights, setWeights] = useState<WeightEntry[]>(INITIAL_WEIGHTS);
+  // Live database state
+  const [activities, setActivities] = useState<LedgerEntry[]>([]);
+  const [weights, setWeights] = useState<WeightEntry[]>([]);
+  const [habits, setHabits] = useState<PresetHabit[]>([]);
+  const [rewards, setRewards] = useState<RewardItem[]>([]);
+  const [today, setToday] = useState<Date | null>(null);
+
+
+  // Loading & error UI state
+  const [loading, setLoading] = useState(true);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   // Modal visibility state
   const [showAddModal, setShowAddModal] = useState(false);
@@ -37,8 +108,87 @@ export default function HomePage() {
   const [customPoints, setCustomPoints] = useState("20");
   const [weightInput, setWeightInput] = useState("");
 
+  // Runs once when the page opens to fetch all 4 tables in parallel
+  useEffect(() => {
+    async function loadDashboardData() {
+      
+      setLoading(true);
+      setErrorMsg(null);
+
+      const [ledgerRes, weightsRes, habitsRes, rewardsRes] = await Promise.all([
+        supabase
+          .from("point_ledger")
+          .select("*")
+          .order("created_at", { ascending: false }),
+        supabase
+          .from("weight_logs")
+          .select("*")
+          .order("logged_date", { ascending: true }),
+        supabase
+          .from("habits")
+          .select("*")
+          .eq("is_active", true)
+          .order("points", { ascending: false }),
+        supabase
+          .from("rewards")
+          .select("*")
+          .eq("is_active", true)
+          .order("cost", { ascending: true }),
+      ]);
+
+      const firstError =
+        ledgerRes.error ||
+        weightsRes.error ||
+        habitsRes.error ||
+        rewardsRes.error;
+
+      if (firstError) {
+        setErrorMsg(firstError.message);
+        setLoading(false);
+        return;
+      }
+
+      setActivities(
+        (ledgerRes.data ?? []).map((row) => ({
+          id: row.id,
+          title: row.title,
+          points: row.points,
+          type: row.type,
+          date: formatActivityDate(row.created_at),
+          createdAt: row.created_at,
+        }))
+      );
+
+      setWeights(
+        (weightsRes.data ?? []).map((row) => ({
+          date: formatShortDate(row.logged_date),
+          weight: Number(row.weight_kg),
+        }))
+      );
+
+      setHabits(
+        (habitsRes.data ?? []).map((row) => ({
+          title: row.title,
+          points: row.points,
+        }))
+      );
+
+      setRewards(
+        (rewardsRes.data ?? []).map((row) => ({
+          id: row.id,
+          title: row.title,
+          cost: row.cost,
+        }))
+      );
+
+      setToday(new Date());
+      setLoading(false);
+    }
+
+    loadDashboardData();
+  }, []);
+
   // --- Computed Dashboard Metrics ---
-  // Balance is calculated directly from the ledger (bank-statement style)
   const balance = activities.reduce((sum, item) => sum + item.points, 0);
 
   const totalEarned = activities
@@ -53,65 +203,169 @@ export default function HomePage() {
         item.title.toLowerCase().includes("cardio"))
   ).length;
 
-  // Target reward progress bar (pinned to "Skip Leg Day" or "Full Rest Day")
-  const targetReward = REWARD_CATALOG[3]; // 200 pts
-  const progressPercent = Math.min(100, Math.max(0, (balance / targetReward.cost) * 100));
+  const weeklyStatus = getWeeklyDots(activities,today);
+  const activeDaysThisWeek = weeklyStatus.filter(
+    (d) => d.status !== "empty"
+  ).length;
+
+  // Pick the highest-cost reward (or a safe fallback while loading) as the goal bar
+  const targetReward = rewards[rewards.length - 1] ?? {
+    id: "fallback",
+    title: "Next Reward",
+    cost: 200,
+  };
+  const progressPercent = Math.min(
+    100,
+    Math.max(0, (balance / targetReward.cost) * 100)
+  );
   const pointsRemaining = Math.max(0, targetReward.cost - balance);
 
-  // Weight calculations
-  const latestWeight = weights[weights.length - 1]?.weight ?? 0;
-  const firstWeight = weights[0]?.weight ?? latestWeight;
-  const weightDelta = Number((latestWeight - firstWeight).toFixed(1));
+  const latestWeight =
+    weights.length > 0 ? weights[weights.length - 1].weight : null;
+  const weightDelta =
+    weights.length >= 2
+      ? Number(
+          (weights[weights.length - 1].weight - weights[0].weight).toFixed(1)
+        )
+      : null;
 
-  // --- Button Handlers ---
-  const addActivity = (title: string, points: number) => {
-    const newItem: ActivityItem = {
-      id: Date.now().toString(),
-      title,
-      points: Math.abs(points),
-      type: "earn",
-      date: "Today",
+  // --- Database Write Handlers ---
+  const addActivity = async (title: string, points: number) => {
+    setErrorMsg(null);
+    const { data, error } = await supabase
+      .from("point_ledger")
+      .insert({
+        title,
+        points: Math.abs(points),
+        type: "earn",
+      })
+      .select()
+      .single();
+
+    if (error) {
+      setErrorMsg(error.message);
+      return;
+    }
+
+    const newItem: LedgerEntry = {
+      id: data.id,
+      title: data.title,
+      points: data.points,
+      type: data.type,
+      date: formatActivityDate(data.created_at),
+      createdAt: data.created_at,
     };
+
     setActivities([newItem, ...activities]);
     setShowAddModal(false);
     setCustomTitle("");
     setCustomPoints("20");
   };
 
-  const redeemReward = (title: string, cost: number) => {
+  const redeemReward = async (title: string, cost: number) => {
     if (balance < cost) return;
-    const newItem: ActivityItem = {
-      id: Date.now().toString(),
-      title: `Redeemed: ${title}`,
-      points: -Math.abs(cost),
-      type: "redeem",
-      date: "Today",
+    setErrorMsg(null);
+
+    const { data, error } = await supabase
+      .from("point_ledger")
+      .insert({
+        title: `Redeemed: ${title}`,
+        points: -Math.abs(cost),
+        type: "redeem",
+      })
+      .select()
+      .single();
+
+    if (error) {
+      setErrorMsg(error.message);
+      return;
+    }
+
+    const newItem: LedgerEntry = {
+      id: data.id,
+      title: data.title,
+      points: data.points,
+      type: data.type,
+      date: formatActivityDate(data.created_at),
+      createdAt: data.created_at,
     };
+
     setActivities([newItem, ...activities]);
     setShowRedeemModal(false);
   };
 
-  const deleteActivity = (id: string) => {
+  const deleteActivity = async (id: string) => {
+    setErrorMsg(null);
+    const { error } = await supabase
+      .from("point_ledger")
+      .delete()
+      .eq("id", id);
+
+    if (error) {
+      setErrorMsg(error.message);
+      return;
+    }
+
     setActivities(activities.filter((item) => item.id !== id));
   };
 
-  const addWeight = (e: React.FormEvent) => {
+  const addWeight = async (e: React.FormEvent) => {
     e.preventDefault();
     const parsed = parseFloat(weightInput);
     if (isNaN(parsed) || parsed <= 0) return;
 
-    const todayLabel = new Date().toLocaleDateString("en-US", {
-      month: "short",
-      day: "numeric",
-    });
+    setErrorMsg(null);
+    // "upsert" inserts today's weight, or updates it if you already weighed in today
+    const { error } = await supabase
+      .from("weight_logs")
+      .upsert(
+        { weight_kg: parsed, logged_date: getLocalDateISO() },
+        { onConflict: "logged_date" }
+      );
 
-    setWeights([...weights, { date: todayLabel, weight: parsed }]);
+    if (error) {
+      setErrorMsg(error.message);
+      return;
+    }
+
+    // Re-fetch weight logs so dates stay sorted cleanly
+    const { data } = await supabase
+      .from("weight_logs")
+      .select("*")
+      .order("logged_date", { ascending: true });
+
+    if (data) {
+      setWeights(
+        data.map((row) => ({
+          date: formatShortDate(row.logged_date),
+          weight: Number(row.weight_kg),
+        }))
+      );
+    }
+
     setWeightInput("");
     setShowWeightModal(false);
   };
 
+  if (loading) {
+    return (
+      <main className="flex min-h-screen items-center justify-center p-4">
+        <p className="text-sm font-medium text-slate-500">
+          Loading your Health Quest...
+        </p>
+      </main>
+    );
+  }
+
   return (
     <main className="space-y-5 p-4">
+      {/* Error Banner (helps debug API key or database issues immediately) */}
+      {errorMsg && (
+        <div className="rounded-xl border border-rose-200 bg-rose-50 p-3 text-xs text-rose-700">
+          <strong>Database error:</strong> {errorMsg}
+        </div>
+      )}
+
       {/* 1. HEADER & WEEKLY CONSISTENCY STRIP */}
       <header className="flex items-center justify-between pt-1">
         <div>
@@ -122,7 +376,7 @@ export default function HomePage() {
         </div>
 
         <div className="flex items-center gap-1.5">
-          {WEEKLY_STATUS.map((item, idx) => (
+          {weeklyStatus.map((item, idx) => (
             <div key={idx} className="flex flex-col items-center gap-1">
               <div
                 className={`flex h-6 w-6 items-center justify-center rounded-full text-[10px] font-bold ${
@@ -147,7 +401,7 @@ export default function HomePage() {
             Points Balance
           </span>
           <span className="flex items-center gap-1 rounded-full bg-emerald-500/20 px-2.5 py-0.5 text-xs font-medium text-emerald-300">
-            <Flame className="h-3.5 w-3.5" /> 5-day streak
+            <Flame className="h-3.5 w-3.5" /> {activeDaysThisWeek}/7 days this week
           </span>
         </div>
 
@@ -204,15 +458,17 @@ export default function HomePage() {
             </span>
             <div className="mt-0.5 flex items-baseline gap-2">
               <span className="text-2xl font-bold text-slate-900">
-                {latestWeight} kg
+                {latestWeight !== null ? `${latestWeight} kg` : "--"}
               </span>
-              <span
-                className={`text-xs font-semibold ${
-                  weightDelta <= 0 ? "text-emerald-600" : "text-rose-500"
-                }`}
-              >
-                {weightDelta > 0 ? `+${weightDelta}` : weightDelta} kg (7d)
-              </span>
+              {weightDelta !== null && (
+                <span
+                  className={`text-xs font-semibold ${
+                    weightDelta <= 0 ? "text-emerald-600" : "text-rose-500"
+                  }`}
+                >
+                  {weightDelta > 0 ? `+${weightDelta}` : weightDelta} kg total
+                </span>
+              )}
             </div>
           </div>
 
@@ -224,8 +480,14 @@ export default function HomePage() {
           </button>
         </div>
 
-        {/* Recharts Graph */}
-        <WeightChart data={weights} />
+        {/* Recharts Graph or Empty State */}
+        {weights.length > 0 ? (
+          <WeightChart data={weights} />
+        ) : (
+          <div className="flex h-32 items-center justify-center rounded-xl border border-dashed border-slate-200 bg-slate-50 px-4 text-center text-xs text-slate-500">
+            Log your first weigh-in to start plotting your Weight vs. Time graph.
+          </div>
+        )}
 
         {/* Mini Supporting Metrics */}
         <div className="mt-3 grid grid-cols-2 gap-3 border-t border-slate-100 pt-3">
@@ -267,40 +529,46 @@ export default function HomePage() {
           </Link>
         </div>
 
-        <div className="divide-y divide-slate-100">
-          {activities.slice(0, 5).map((item) => (
-            <div
-              key={item.id}
-              className="flex items-center justify-between py-2.5"
-            >
-              <div>
-                <p className="text-sm font-medium text-slate-800">
-                  {item.title}
-                </p>
-                <p className="text-xs text-slate-400">{item.date}</p>
-              </div>
+        {activities.length === 0 ? (
+          <p className="py-6 text-center text-xs text-slate-400">
+            No activities logged yet. Tap <strong>+ Add Activity</strong> to earn your first points!
+          </p>
+        ) : (
+          <div className="divide-y divide-slate-100">
+            {activities.slice(0, 5).map((item) => (
+              <div
+                key={item.id}
+                className="flex items-center justify-between py-2.5"
+              >
+                <div>
+                  <p className="text-sm font-medium text-slate-800">
+                    {item.title}
+                  </p>
+                  <p className="text-xs text-slate-400">{item.date}</p>
+                </div>
 
-              <div className="flex items-center gap-3">
-                <span
-                  className={`text-sm font-bold ${
-                    item.type === "earn"
-                      ? "text-emerald-600"
-                      : "text-amber-600"
-                  }`}
-                >
-                  {item.points > 0 ? `+${item.points}` : item.points} pts
-                </span>
-                <button
-                  onClick={() => deleteActivity(item.id)}
-                  title="Undo entry"
-                  className="text-slate-300 transition hover:text-rose-500"
-                >
-                  <Trash2 className="h-4 w-4" />
-                </button>
+                <div className="flex items-center gap-3">
+                  <span
+                    className={`text-sm font-bold ${
+                      item.type === "earn"
+                        ? "text-emerald-600"
+                        : "text-amber-600"
+                    }`}
+                  >
+                    {item.points > 0 ? `+${item.points}` : item.points} pts
+                  </span>
+                  <button
+                    onClick={() => deleteActivity(item.id)}
+                    title="Undo entry"
+                    className="text-slate-300 transition hover:text-rose-500"
+                  >
+                    <Trash2 className="h-4 w-4" />
+                  </button>
+                </div>
               </div>
-            </div>
-          ))}
-        </div>
+            ))}
+          </div>
+        )}
       </section>
 
       {/* --- MODAL 1: ADD ACTIVITY --- */}
@@ -323,7 +591,7 @@ export default function HomePage() {
               Quick Presets
             </p>
             <div className="mb-4 grid grid-cols-1 gap-2">
-              {PRESET_HABITS.map((habit) => (
+              {habits.map((habit) => (
                 <button
                   key={habit.title}
                   onClick={() => addActivity(habit.title, habit.points)}
@@ -383,7 +651,8 @@ export default function HomePage() {
                   Redeem Rewards
                 </h3>
                 <p className="text-xs text-slate-500">
-                  Available balance: <strong className="text-slate-900">{balance} pts</strong>
+                  Available balance:{" "}
+                  <strong className="text-slate-900">{balance} pts</strong>
                 </p>
               </div>
               <button
@@ -395,7 +664,7 @@ export default function HomePage() {
             </div>
 
             <div className="space-y-2">
-              {REWARD_CATALOG.map((reward) => {
+              {rewards.map((reward) => {
                 const canAfford = balance >= reward.cost;
                 return (
                   <button
