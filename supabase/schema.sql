@@ -46,3 +46,12 @@ insert into rewards (title, cost) values
   ('Cheat Meal', 100),
   ('Skip Leg Day', 150),
   ('Full Rest & Couch Day', 200);
+
+grant usage on schema public to anon, authenticated;
+
+grant select, insert, update, delete on table
+  public.habits,
+  public.rewards,
+  public.point_ledger,
+  public.weight_logs
+to anon, authenticated;

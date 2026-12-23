@@ -23,3 +23,24 @@ export interface RewardItem {
   title: string;
   cost: number;
 }
+
+export interface LedgerRecord {
+  id: string;
+  title: string;
+  points: number;
+  type: ActivityType;
+  created_at: string;
+}
+
+export interface HabitRecord {
+  id: string;
+  title: string;
+  points: number;
+  is_active: boolean;
+}
+
+export interface WeightLogRecord {
+  id: string;
+  weight_kg: number;
+  logged_date: string; // "YYYY-MM-DD"
+}
